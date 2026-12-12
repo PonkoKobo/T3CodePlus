@@ -4,6 +4,8 @@ Switch models, adjust effort and speed, annotate a video frame, and turn project
 
 **Unofficial community add-on.** T3CodePlus is independent of T3 Tools, Inc.
 
+**[Download the latest release](https://github.com/PonkoKobo/T3CodePlus/releases/latest)** · [Desktop](#desktop-app) · [Browser extensions](#browser-extension-web-app-and-t3-connect)
+
 [See the animated walkthrough](SHOWCASE.md) · [Install](#install) · [Shortcuts and features](#features) · [Privacy](#privacy-and-permissions)
 
 <a href="SHOWCASE.md"><img src="assets/cover.png" width="600" alt="Model wheel, effort and speed controls, and an annotated video frame"></a>
@@ -23,14 +25,16 @@ On Mac, use Option for Alt. Speed choices come from the active model. Faster mod
 
 ## Install
 
-For a review build, [build the packages](#build-and-release) or download the **release** artifact from a successful [CI run](https://github.com/PonkoKobo/T3CodePlus/actions). Published versions will appear under [GitHub Releases](https://github.com/PonkoKobo/T3CodePlus/releases).
+Choose one ZIP below. The desktop add-on uses your installed copy of T3 Code. The browser extensions work with the web app and T3 Connect.
 
-| Platform | Package |
+| Download | Install |
 | --- | --- |
-| [Windows, macOS or Linux](#desktop-app) | `T3CodePlus-<version>.zip` |
-| [Chrome](#browser-extension-web-app-and-t3-connect) | `T3CodePlus-extension-chrome-<version>.zip` |
-| [Edge](#browser-extension-web-app-and-t3-connect) | `T3CodePlus-extension-edge-<version>.zip` |
-| [Firefox](#browser-extension-web-app-and-t3-connect) | `T3CodePlus-extension-firefox-<version>.zip` for temporary testing. Use a signed XPI for permanent installation when available. |
+| [Desktop ZIP](https://github.com/PonkoKobo/T3CodePlus/releases/download/v0.1.0/T3CodePlus-0.1.0.zip) | Extract and run `install.cmd` on Windows, `install.command` on macOS or `./install.sh` on Linux. [Desktop guide](#desktop-app) |
+| [Chrome extension ZIP](https://github.com/PonkoKobo/T3CodePlus/releases/download/v0.1.0/T3CodePlus-extension-chrome-0.1.0.zip) | Extract, open `chrome://extensions`, enable Developer mode and choose **Load unpacked**. |
+| [Edge extension ZIP](https://github.com/PonkoKobo/T3CodePlus/releases/download/v0.1.0/T3CodePlus-extension-edge-0.1.0.zip) | Extract, open `edge://extensions`, enable Developer mode and choose **Load unpacked**. |
+| [Firefox extension ZIP](https://github.com/PonkoKobo/T3CodePlus/releases/download/v0.1.0/T3CodePlus-extension-firefox-0.1.0.zip) | Temporary install. In `about:debugging#/runtime/this-firefox`, choose **Load Temporary Add-on** and select the ZIP. |
+
+For permanent Firefox installs, check the [latest release](https://github.com/PonkoKobo/T3CodePlus/releases/latest) for a signed XPI. [Browser setup and updates](#browser-extension-web-app-and-t3-connect)
 
 Desktop compatibility checks cover T3 Code 0.1.12 through 0.1.15. If your version is newer, the add-on starts paused. **Try my features** enables general tools for the current window. Version-specific fixes stay off until checked.
 
@@ -375,7 +379,7 @@ changes in the notes and bump the minor version. The browser manifest requires a
 version commit and its matching annotated tag together, then verify the release is live.
 
 1. Run `npm run release:version -- patch` (or `minor` or `major`) to update the package, lockfile and
-   extension manifest together. The bundle takes its displayed version from `package.json` at build time.
+   extension manifest together and refresh the README download links. The bundle takes its displayed version from `package.json` at build time.
    For the first release of an already-set version, skip the bump.
 2. Run the package command and tests, then commit the changes at the tip of the default branch.
 3. Tag that commit with the version from `package.json` and a short note about what changed for users.

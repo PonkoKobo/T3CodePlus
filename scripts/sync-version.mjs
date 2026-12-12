@@ -6,6 +6,8 @@ if (process.argv.length !== 3 || !["patch", "minor", "major"].includes(bump)) {
   throw new Error("Usage: npm run release:version -- <patch|minor|major>");
 }
 
+const { version: previous } = JSON.parse(readFileSync("package.json", "utf8"));
+const readme = readFileSync("README.md", "utf8");
 const path = "extension/manifest.json";
 const manifest = readFileSync(path, "utf8");
 const versionField = /^(\s*"version"\s*:\s*)"[^"]*"/m;
@@ -16,3 +18,6 @@ execFileSync(process.execPath, [process.env.npm_execpath, "version", bump, "--no
 const { version } = JSON.parse(readFileSync("package.json", "utf8"));
 const updated = manifest.replace(versionField, (_, field) => field + JSON.stringify(version));
 writeFileSync(path, updated);
+const links = readme.replaceAll(`/releases/download/v${previous}/`, `/releases/download/v${version}/`)
+  .replaceAll(`-${previous}.zip)`, `-${version}.zip)`);
+writeFileSync("README.md", links);

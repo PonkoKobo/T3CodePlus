@@ -150,6 +150,11 @@ test("release zips are valid and complete and match their published checksums", 
   assert.ok(existsSync(join(root, "release", desktopName)), "run `npm run package` first");
   const archives = new Map([desktopName, ...extensions.map(({ name }) => name)]
     .map((name) => [name, read(`release/${name}`)]));
+  const readme = read("README.md").toString("utf8");
+  for (const name of archives.keys()) {
+    assert.ok(readme.includes(`https://github.com/PonkoKobo/T3CodePlus/releases/download/v${version}/${name})`),
+      `README download link for ${name}`);
+  }
   const checksums = [...archives].map(([name, data]) => `${createHash("sha256").update(data).digest("hex")}  ${name}\n`);
   assert.equal(
     read("release/SHA256SUMS.txt").toString("utf8"),

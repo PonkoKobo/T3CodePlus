@@ -1,17 +1,19 @@
 # Firefox releases
 
-In the GitHub repository, open **Settings → Secrets and variables → Actions** and create two repository secrets.
+Each annotated release tag publishes desktop, Chrome, Edge and Firefox ZIPs. The Firefox ZIP supports temporary testing. With neither signing secret configured and no signed XPI on a draft, the workflow skips submission to Mozilla. If just one secret is set or signing fails, the release stops for review.
+
+For permanent Firefox installation, configure signing or supply a signed XPI on a release draft before pushing the tag. To configure signing, open **Settings → Secrets and variables → Actions** and create two repository secrets.
 
 | Secret name | Value from Mozilla Add-ons |
 | --- | --- |
 | `AMO_JWT_ISSUER` | JWT issuer |
 | `AMO_JWT_SECRET` | JWT secret |
 
-A push of an annotated `vX.Y.Z` tag runs the package and test jobs first. The release workflow submits the Firefox build to Mozilla for unlisted signing and adds the returned `.xpi` and its SHA-256 checksum to the GitHub release. Firefox users can install the signed download from the gear menu in `about:addons` using **Install Add-on From File**. The Firefox ZIP remains available for temporary installs.
+A push of an annotated `vX.Y.Z` tag runs the package and test jobs first. With both secrets configured, the release workflow submits the Firefox build to Mozilla for unlisted signing and adds the returned `.xpi` and its SHA-256 checksum to the GitHub release. Firefox users can install the signed download from the gear menu in `about:addons` using **Install Add-on From File**. The Firefox ZIP remains available for temporary installs.
 
-The combined browser release requires a signed Firefox XPI. If the signing step reports `Forbidden` and asks for the distribution agreement and review policies, the add-on owner must review and accept them on [Mozilla's API Credentials page](https://addons.mozilla.org/en-US/developers/addon/api/key/). Rerun the failed release jobs afterward. If Mozilla already has the version and is still reviewing it, check that version in the Add-ons Developer Hub before retrying.
+If the signing step reports `Forbidden` and asks for the distribution agreement and review policies, the add-on owner must review and accept them on [Mozilla's API Credentials page](https://addons.mozilla.org/en-US/developers/addon/api/key/). Rerun the failed release jobs afterward. If Mozilla already has the version and is still reviewing it, check that version in the Add-ons Developer Hub before retrying.
 
-Before announcing a Firefox release, confirm the matching `T3CodePlus-extension-firefox-<version>.xpi` is present in GitHub Releases and its hash matches `SHA256SUMS.txt`. Install it over the previous signed version in an isolated Firefox profile to verify the version changes and settings carry over. [Plus's Windows updater](../README.md#github-updates-on-windows) detects the published XPI and links directly to it from Options.
+Before announcing a signed Firefox release, confirm the matching `T3CodePlus-extension-firefox-<version>.xpi` is present in GitHub Releases and its hash matches `SHA256SUMS.txt`. Install it over the previous signed version in an isolated Firefox profile to verify the version changes and settings carry over. [Plus's Windows updater](../README.md#github-updates-on-windows) detects the published XPI and links directly to it from Options.
 
 ## Recover a release when the signing API is unavailable
 
