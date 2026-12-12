@@ -1,0 +1,249 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # The desktop installer writes different things on each OS, so all three run it.
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22 # zlib.crc32 (used by the packager) needs 22.2+
+          cache: npm
+      - name: Require a release tag for version bumps
+        if: matrix.os == 'ubuntu-latest' && github.event_name == 'push' && github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+        shell: bash
+        env:
+          PREVIOUS_SHA: ${{ github.event.before }}
+        run: |
+          if [[ "$PREVIOUS_SHA" == 0000000000000000000000000000000000000000 ]]; then
+            exit 0
+          fi
+          git fetch --no-tags origin "$PREVIOUS_SHA"
+          previous_version=$(git show "$PREVIOUS_SHA:package.json" | jq -er '.version')
+          version=$(jq -er '.version' package.json)
+          if [[ "$version" == "$previous_version" ]]; then
+            exit 0
+          fi
+
+          tag="v$version"
+          tagged_commit=$(git ls-remote origin "refs/tags/$tag^{}" | cut -f1)
+          if [[ "$tagged_commit" != "$GITHUB_SHA" ]]; then
+            echo "::error::Push the version bump and its matching annotated tag $tag at the same commit."
+            exit 1
+          fi
+      - run: npm ci
+      - uses: actions/setup-dotnet@v4
+        if: matrix.os != 'macos-latest'
+        with:
+          dotnet-version: 10.0.x
+      - run: npm run package
+        env:
+          T3P_BUNDLE_WINDOWS_BROWSER: ${{ matrix.os == 'ubuntu-latest' && '1' || '0' }}
+      - run: npm test
+      - name: Upload release zips
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            release/*.zip
+            release/SHA256SUMS.txt
+          if-no-files-found: error
+          overwrite: true
+
+  prepare_release:
+    name: Prepare GitHub release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: test
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write # GitHub exposes draft releases to callers with push access.
+    outputs:
+      summary: ${{ steps.tag.outputs.summary }}
+      draft_id: ${{ steps.draft.outputs.id }}
+      manual_xpi: ${{ steps.draft.outputs.manual }}
+    steps:
+      - name: Validate release tag
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag_object=$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq '.object | select(.type == "tag") | .sha')
+          if [[ -z "$tag_object" ]]; then
+            echo "::error::Use an annotated tag with a short user-facing release note."
+            exit 1
+          fi
+          summary=$(gh api "repos/$GH_REPO/git/tags/$tag_object" --jq '.message | split("\n")[0]')
+          if [[ ! "$summary" =~ [^[:space:]] ]]; then
+            echo "::error::Start the tag message with a short user-facing release note."
+            exit 1
+          fi
+          printf 'summary=%s\n' "$summary" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - name: Prepare Firefox submission
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          mkdir "$RUNNER_TEMP/firefox-submission"
+          cp "release/T3CodePlus-extension-firefox-$version.zip" "$RUNNER_TEMP/firefox-submission/"
+          unzip -q "release/T3CodePlus-extension-firefox-$version.zip" -d "$RUNNER_TEMP/firefox-extension"
+          git archive --format=zip --output="$RUNNER_TEMP/firefox-submission/firefox-source.zip" HEAD -- \
+            README.md SHOWCASE.md LICENSE package.json package-lock.json install.cmd install.command install.sh \
+            assets desktop extension scripts src docs/FIREFOX_RELEASE.md
+          npm install --prefix "$RUNNER_TEMP/firefox-signing-tools" --no-audit --no-fund --no-save web-ext@10.8.0
+          "$RUNNER_TEMP/firefox-signing-tools/node_modules/.bin/web-ext" lint \
+            --source-dir "$RUNNER_TEMP/firefox-extension" --self-hosted
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firefox-signing-inputs
+          path: ${{ runner.temp }}/firefox-submission/*.zip
+          if-no-files-found: error
+          overwrite: true
+      - name: Check for a manually signed XPI on the release draft
+        id: draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          asset="T3CodePlus-extension-firefox-${GITHUB_REF_NAME#v}.xpi"
+          draft=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" |
+            jq -s --arg tag "$GITHUB_REF_NAME" '[.[][] | select(.tag_name == $tag and .draft)] | first // {}')
+          printf 'id=%s\n' "$(jq -r '.id // empty' <<< "$draft")" >> "$GITHUB_OUTPUT"
+          asset_id=$(jq -r --arg asset "$asset" 'first(.assets[]? | select(.name == $asset and .state == "uploaded") | .id) // empty' <<< "$draft")
+          mkdir "$RUNNER_TEMP/firefox-signed"
+          if [[ -n "$asset_id" ]]; then
+            gh api -H 'Accept: application/octet-stream' "repos/$GH_REPO/releases/assets/$asset_id" > "$RUNNER_TEMP/firefox-signed/$asset"
+            echo "manual=true" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Sign Firefox extension with Mozilla
+        if: steps.draft.outputs.manual != 'true'
+        shell: bash
+        env:
+          WEB_EXT_API_KEY: ${{ secrets.AMO_JWT_ISSUER }}
+          WEB_EXT_API_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [[ -z "$WEB_EXT_API_KEY" || -z "$WEB_EXT_API_SECRET" ]]; then
+            echo '::error::Set both AMO signing secrets or attach the Mozilla-signed XPI to the release draft. See docs/FIREFOX_RELEASE.md.'
+            exit 1
+          fi
+          "$RUNNER_TEMP/firefox-signing-tools/node_modules/.bin/web-ext" sign \
+            --channel unlisted --source-dir "$RUNNER_TEMP/firefox-extension" \
+            --artifacts-dir "$RUNNER_TEMP/firefox-signed" \
+            --upload-source-code "$RUNNER_TEMP/firefox-submission/firefox-source.zip" --approval-timeout 900000
+      - name: Match signed XPI to the built Firefox release
+        shell: bash
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          firefox_asset="T3CodePlus-extension-firefox-$version"
+          shopt -s nullglob
+          files=("$RUNNER_TEMP/firefox-signed/"*.xpi)
+          if [[ ${#files[@]} -ne 1 ]]; then
+            echo '::error::Expected one signed Firefox XPI from Mozilla.'
+            exit 1
+          fi
+          python3 scripts/verify-firefox-xpi.py "release/$firefox_asset.zip" "${files[0]}"
+          mkdir signed
+          mv "${files[0]}" "signed/$firefox_asset.xpi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firefox-signed
+          path: signed/*.xpi
+          if-no-files-found: error
+          overwrite: true
+
+  release:
+    name: Publish GitHub release
+    needs: prepare_release
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: release
+      - uses: actions/download-artifact@v4
+        with:
+          name: firefox-signed
+          path: release
+      - name: Publish with install downloads
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_SUMMARY: ${{ needs.prepare_release.outputs.summary }}
+          DRAFT_ID: ${{ needs.prepare_release.outputs.draft_id }}
+          MANUAL_XPI: ${{ needs.prepare_release.outputs.manual_xpi }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          firefox_asset="T3CodePlus-extension-firefox-$version"
+          (cd release && sha256sum "$firefox_asset.xpi" >> SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
+          install_notes=$(cat <<'EOF'
+          ## Install
+
+          - **Desktop** — Extract the desktop ZIP and run `install.cmd` on Windows, `install.command` on macOS, or `./install.sh` on Linux. Then start **T3CodePlus**.
+          - **Chrome and Edge** — Download the ZIP labeled for your browser and extract it. In `chrome://extensions` or `edge://extensions`, enable Developer mode and use **Load unpacked** to select the extracted folder.
+          - **Firefox** — Download the signed XPI. In `about:addons`, open the gear menu, select **Install Add-on From File**, and choose the XPI.
+          - **Future updates** — Enable **Install updates automatically** in the desktop Plus menu or Windows Chrome or Edge Options. Firefox on Windows shows updates and links to the signed XPI. See the [setup guide](https://github.com/PonkoKobo/t3codeplus#github-updates-on-windows).
+          EOF
+          )
+          notes=$(printf "## What's new\n\n%s\n\n%s\n" "$RELEASE_SUMMARY" "$install_notes")
+          assets=(
+            "release/T3CodePlus-$version.zip#Desktop installer (Windows, macOS, Linux)"
+            "release/T3CodePlus-extension-chrome-$version.zip#Chrome extension"
+            "release/T3CodePlus-extension-edge-$version.zip#Microsoft Edge extension"
+            "release/$firefox_asset.zip#Firefox extension (temporary install)"
+            release/SHA256SUMS.txt
+          )
+          if [[ "$MANUAL_XPI" != true ]]; then
+            assets+=("release/$firefox_asset.xpi#Firefox extension (signed install)")
+          fi
+          if [[ -n "$DRAFT_ID" ]]; then
+            draft=$(gh api "repos/$GH_REPO/releases/$DRAFT_ID")
+            jq -e --arg tag "$GITHUB_REF_NAME" '.draft and .tag_name == $tag' <<< "$draft" >/dev/null
+            if [[ "$MANUAL_XPI" == true ]]; then
+              digest="sha256:$(sha256sum "release/$firefox_asset.xpi" | cut -d ' ' -f 1)"
+              if ! jq -e --arg asset "$firefox_asset.xpi" --arg digest "$digest" \
+                'any(.assets[]; .name == $asset and .digest == $digest)' <<< "$draft" >/dev/null; then
+                echo "::error::The signed XPI on the draft changed. Rerun the prepare job to verify the current file."
+                exit 1
+              fi
+            fi
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+            gh release edit "$GITHUB_REF_NAME" --verify-tag --draft=false --title "T3CodePlus $version" --notes "$notes"
+          else
+            gh release create "$GITHUB_REF_NAME" "${assets[@]}" \
+              --verify-tag --title "T3CodePlus $version" --notes "$notes" --generate-notes
+          fi

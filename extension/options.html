@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>T3CodePlus options</title>
+<style>
+  :root { color-scheme: light dark; --fg:#1b1b1f; --muted:#666; --bg:#fff; --line:#ddd; --accent:#0f766e; }
+  @media (prefers-color-scheme: dark) { :root { --fg:#eee; --muted:#999; --bg:#18181b; --line:#333; } }
+  body { font: 14px/1.5 system-ui, sans-serif; color: var(--fg); background: var(--bg); max-width: 640px; margin: 32px auto; padding: 0 16px; }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .muted { color: var(--muted); }
+  form { display: flex; gap: 8px; margin: 16px 0; }
+  input { flex: 1; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: inherit; font: inherit; }
+  button { padding: 8px 14px; border-radius: 8px; border: 1px solid var(--line); background: transparent; color: inherit; font: inherit; cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border-color: transparent; }
+  ul { list-style: none; padding: 0; }
+  li { display: flex; justify-content: space-between; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  code { font-size: 13px; overflow-wrap: anywhere; }
+  li { gap: 10px; }
+  button:not(.primary):not(:disabled):hover { background: #8882; }
+  button.primary:not(:disabled):hover { background: #0b665d; }
+  :is(button,input,a):focus-visible { outline: 2px solid light-dark(#2264bd,#96bbff); outline-offset: 2px; }
+  input[type=checkbox] { width: 17px; height: 17px; vertical-align: middle; }
+  #list:empty::before { content: "No additional addresses"; color: var(--muted); }
+  @media (max-width: 500px) { body { margin: 16px auto; } input { font-size: 16px; } }
+  h2 { font-size: 16px; }
+  section { border-top: 1px solid var(--line); margin-top: 24px; padding-top: 6px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  button:disabled { cursor: default; opacity: .6; }
+</style>
+</head>
+<body>
+  <h1>T3CodePlus</h1>
+  <p class="muted">Unofficial add-on for T3 Code. Not affiliated with or endorsed by T3 Tools, Inc.</p>
+  <p>Runs on <code>https://app.t3.codes</code> automatically. Add any other address where you open T3 Code in this browser, such as a local <code>t3</code> server or a Tailscale host.</p>
+  <label for="origin">T3 Code address</label>
+  <form id="add">
+    <input id="origin" placeholder="http://localhost:3773" autocomplete="off" required>
+    <button class="primary" type="submit">Add</button>
+  </form>
+  <p id="status" class="muted" role="status"></p>
+  <ul id="list" aria-label="Additional T3 Code addresses"></ul>
+  <p class="muted">For shortcut syncing, open Plus → Tools → Sync shortcut order in T3 Code. Choose the same shared project on each device.</p>
+  <section aria-labelledby="updates-heading">
+    <h2 id="updates-heading">Plus updates</h2>
+    <p><span id="installed-version"></span> · <a href="https://github.com/PonkoKobo/t3codeplus/releases/latest" target="_blank" rel="noopener noreferrer">GitHub Releases</a></p>
+    <div id="updater" hidden>
+      <p id="update-status" role="status"></p>
+      <p id="balance-setting" hidden>
+        <label><input id="allow-balances" type="checkbox"> Allow local balance checks</label>
+        <br><small>On request, the helper reads Codex and OpenRouter balances and shares them with the current T3 page. Only enable this for trusted sites.</small>
+      </p>
+      <p id="auto-update-setting" hidden>
+        <label><input id="auto-updates" type="checkbox"> Install updates automatically</label>
+      </p>
+      <div class="actions">
+        <button id="connect-updates" type="button" hidden>Connect updater</button>
+        <button id="check-updates" type="button" hidden>Check now</button>
+        <button id="install-update" type="button" class="primary" hidden>Install update</button>
+        <a id="signed-update" target="_blank" rel="noopener noreferrer" hidden>Download signed XPI</a>
+      </div>
+      <p class="muted"><a href="https://github.com/PonkoKobo/t3codeplus#github-updates-on-windows" target="_blank" rel="noopener noreferrer">Windows updater setup</a></p>
+    </div>
+  </section>
+  <script src="options.js"></script>
+</body>
+</html>

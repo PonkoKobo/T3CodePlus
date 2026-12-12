@@ -1,0 +1,612 @@
+// Build first. Use PLAYWRIGHT_CORE=/path/to/playwright-core/index.mjs or a local Playwright install.
+import assert from "node:assert/strict";
+import { readFileSync, mkdirSync, appendFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { checkBrowserControls } from "./check-browser-controls.mjs";
+import { checkSwitcherLayouts } from "./check-switcher-layouts.mjs";
+import { checkWorkspaceControls } from "./check-workspace-controls.mjs";
+import { fixture } from "./ux-fixture.mjs";
+
+const { chromium } = await import(process.env.PLAYWRIGHT_CORE ? pathToFileURL(process.env.PLAYWRIGHT_CORE) : "playwright-core");
+const dir = resolve(".artifacts/ux-refresh");
+mkdirSync(dir,{recursive:true});
+const before = process.argv.includes("--before");
+const executablePath = process.env.CHROME_PATH || (process.platform==="win32" ? "C:/Program Files/Google/Chrome/Application/chrome.exe" : undefined);
+const launcher = await chromium.launchServer({executablePath, headless:true, args:["--disable-background-networking"]});
+const log=join(dir,"processes.jsonl");
+// A launchServer child is owned by this run. Verify the creation time before shutdown on Windows.
+const child=launcher.process();
+function identity(){
+  if (process.platform!=="win32") return {pid:child.pid,parentPid:process.pid};
+  const command="$p=Get-CimInstance Win32_Process -Filter 'ProcessId="+child.pid+"';if ($p) { [pscustomobject]@{pid=$p.ProcessId;parentPid=$p.ParentProcessId;created=$p.CreationDate.ToUniversalTime().ToString('o')} | ConvertTo-Json -Compress }";
+  return JSON.parse(execFileSync("powershell.exe",["-NoProfile","-Command",command],{windowsHide:true,encoding:"utf8"}));
+}
+const started=identity();
+function record(event){appendFileSync(log,JSON.stringify({label:"Plus UX checks", event, at:new Date().toISOString(),...started,log})+"\n")}
+record("started");
+try {
+  const browser=await chromium.connect(launcher.wsEndpoint());
+  for (const desktop of process.argv.includes("--extension-only")?[]:[true,false]){
+    const mode=desktop?"desktop":"web";
+    const code=readFileSync(before?join(dir,mode+"-before.js"):desktop?"dist/t3p-core.js":"extension/core.js","utf8");
+    const page=await browser.newPage({viewport:{width:1280,height:800}});
+    const errors=[];
+    page.on("pageerror",err=>{errors.push(err.message);console.error(err.message)});
+    page.setDefaultTimeout(4500);
+    await page.route("**/*",r=>r.request().isNavigationRequest()?r.fulfill({contentType:"text/html",body:"<!doctype html><html><body></body></html>"}):r.abort());
+    await page.goto("https://plus.test/thread/example");
+    await page.evaluate(fixture,desktop);
+    await page.addScriptTag({content:code});
+    const q=sel=>page.locator(sel);
+    const shot=async (suffix)=>page.screenshot({path:join(dir,mode+"-"+(before?"before":"after")+"-"+suffix+".png")});
+    const example = async (locator, name) => {
+      if (before || !desktop) return;
+      const box = await locator.boundingBox();
+      const clip = {x:Math.floor(box.x),y:Math.floor(box.y),width:Math.ceil(box.width),height:Math.ceil(box.height)};
+      await page.screenshot({path:join(dir,name+".png"),clip,style:"#root,.t3p-toast {visibility:hidden!important}"});
+    };
+    const press=key=>page.keyboard.press(key);
+    const pause=ms=>page.waitForTimeout(ms);
+    const toolbar=q("[data-t3p-loaded]");
+    const menu=q("[data-t3p-menu]");
+    const wheel=async(sel,flags)=>q(sel).first().evaluate((el,flags)=>{
+      const e=new WheelEvent("wheel",{bubbles:true,cancelable:true,deltaY:100,...flags});
+      el.dispatchEvent(e);return e.defaultPrevented;
+    },flags);
+    const hold=async()=>{await q("#background").focus();await page.mouse.move(624,373);await page.keyboard.down("Control");await page.keyboard.down("Alt")};
+    const release=async()=>{await page.keyboard.up("Alt");await page.keyboard.up("Control");await pause(150)};
+    const openImage=async(reopen=false)=>{
+      await page.evaluate(reopen=>fixture.open(reopen?URL.createObjectURL(fixture.copied):undefined),reopen);
+      await q("[data-t3p-annotate]").click();await q(".t3p-annotate").waitFor();
+    };
+    await toolbar.waitFor();
+    assert.equal(await page.evaluate(()=>__t3p.surface),mode);
+    if (!before) {
+      await page.evaluate(()=>{
+        const row=document.createElement("li");
+        row.dataset.threadItem="environment:alpha";
+        row.innerHTML='<button data-slot="menu-trigger" aria-haspopup="menu"><svg class="lucide-clock"></svg></button>';
+        row.__reactFiber$test={memoizedProps:{thread:{id:"alpha"},onSnooze(){}}};
+        row.onclick=()=>fixture.nav++;
+        document.querySelector("#chat").prepend(row);
+      });
+      const copy=q("[data-t3p-copy-thread-id]");
+      await copy.click();
+      assert.equal(await page.evaluate(()=>fixture.hex),"alpha");
+      await page.evaluate(()=>{
+        const row=document.querySelector("li[data-thread-item]");
+        row.dataset.threadItem="other:beta";
+        row.__reactFiber$test.memoizedProps.thread.id="beta";
+      });
+      await copy.press("Enter");
+      assert.equal(await page.evaluate(()=>fixture.hex),"beta");
+      assert.equal(await page.evaluate(()=>fixture.nav),0);
+      await page.evaluate(()=>document.querySelector("li[data-thread-item] [data-slot=menu-trigger]").remove());
+      await copy.waitFor({state:"detached"});
+      await page.evaluate(()=>{document.querySelector("li[data-thread-item]").remove();document.querySelector(".t3p-toast")?.remove()});
+    }
+    await toolbar.click();
+    await menu.waitFor(); await shot("menu");
+    if (!before) {
+      const tab = name => menu.getByRole("tab",{name,exact:true});
+      const search = q(".t3p-panel-search input");
+      const scroll = q(".t3p-panel-scroll");
+      assert.equal(await menu.getAttribute("data-tab"),"tools");
+      await example(menu,"plus-menu");
+      await press("ArrowDown");await press("ArrowDown");
+      assert.match(await page.evaluate(()=>document.activeElement.innerText),/Image gallery/);
+      await press("ArrowUp");await press("ArrowUp");
+      assert.equal(await search.evaluate(el=>el===document.activeElement),true);
+      await search.fill("gallery");assert.equal(await q(".t3p-tool:visible").count(),1);
+      await press("Escape");assert.equal(await search.inputValue(),"");
+      await tab("Shortcuts").click();await shot("shortcuts");
+      assert.match(await menu.innerText(),/1–7/);
+      await search.fill("ctrl+alt");assert.ok(await q(".t3p-key-row:visible").count()>=2);
+      await press("Escape");await tab("Shortcuts").focus();await press("ArrowRight");
+      assert.equal(await menu.getAttribute("data-tab"),"settings");
+      await shot("settings");
+      await page.setViewportSize({width:390,height:650});
+      const rows=menu.locator("[data-t3p-feature]");
+      assert.equal(await rows.count(),desktop?17:14);
+      await page.evaluate(()=>window.originalMenu=document.querySelector("[data-t3p-menu]"));
+      for(const control of await rows.all()) {
+        const id=await control.getAttribute("data-t3p-feature");
+        await control.scrollIntoViewIfNeeded();await control.focus();
+        const top=await control.evaluate(el=>el.getBoundingClientRect().top);
+        await control.click();assert.equal(await control.isChecked(),false,id);
+        assert.ok(await control.evaluate(el=>el===document.activeElement && window.originalMenu===el.closest("[data-t3p-menu]")),id+" lost focus or rebuilt");
+        assert.ok(Math.abs(await control.evaluate(el=>el.getBoundingClientRect().top)-top)<38,id+" jumped");
+        await control.click();assert.ok(await control.isChecked());
+      }
+      assert.equal(await page.evaluate(()=>__t3p.enabled().length),desktop?17:14);
+      await scroll.evaluate(el=>el.scrollTop=el.scrollHeight);
+      const previousY=await page.evaluate(()=>scrollY);
+      const r=await scroll.boundingBox();await page.mouse.move(r.x+25,r.y+80);await page.mouse.wheel(0,190);await pause(150);
+      assert.equal(await page.evaluate(()=>scrollY),previousY,"scroll chained to background");
+      assert.equal(await wheel(".t3p-panel-scroll",{ctrlKey:true,shiftKey:true}),false);
+      assert.equal(await q("[data-t3p-carousel]").count(),0);
+      await tab("Tools").click();
+      await page.evaluate(()=>document.documentElement.classList.add("light"));
+      await shot("tools-narrow");
+      await page.evaluate(()=>document.documentElement.classList.remove("light"));
+      await page.setViewportSize({width:1280,height:800});
+      await q(".t3p-tool").filter({hasText:"Annotate screenshot"}).click();
+      await q(".t3p-import-zone").waitFor();await shot("import");await press("Escape");
+      assert.equal(await toolbar.evaluate(el=>el===document.activeElement),true);
+      await toolbar.click();await search.fill("notes");await press("Enter");
+      await q(".t3p-notes-open .t3p-notes-surface").waitFor();await press("Escape");
+      await q(".t3p-notes-open").waitFor({state:"detached"});
+      await toolbar.click();await search.fill("favorites");await press("Enter");
+      await q(".t3p-favorites-toolbar button").filter({hasText:"Done"}).waitFor();
+      const grips=q(".t3p-favorites-grip");
+      const moveGrip=async(cancel=false)=>{
+        const a=await grips.first().boundingBox(),b=await grips.nth(1).boundingBox();
+        await page.mouse.move(a.x+9,a.y+12);await page.mouse.down();
+        await page.mouse.move(b.x+9,b.y+12,{steps:4});
+        if(cancel)await press("Escape");
+        await page.mouse.up();await pause(100);
+      };
+      const order=()=>page.evaluate(()=>JSON.parse(localStorage.getItem("t3p.favorite-order:fixture")));
+      await moveGrip(true);assert.equal(await order(),null,"Esc did not cancel favorites drag");
+      await moveGrip();assert.equal((await order())[0],"model:5:codexslot1");
+      await moveGrip();assert.equal((await order())[0],"model:5:codexslot0");
+      await shot("reorder");
+      assert.equal(await q('.t3p-favorites-number[data-lab="Claude"]').count(),2);
+      await page.evaluate(()=>localStorage.removeItem("t3p.favorite-order:fixture"));
+      await page.evaluate(()=>document.querySelector("[data-model-picker-content]")?.remove());
+      await toolbar.click();
+    }
+    await press("Escape");
+    await hold();
+    await q("[data-t3p-carousel] [role=option]").first().waitFor();await shot("models");
+    await release();
+    assert.deepEqual(await page.evaluate(()=>fixture.picks),[]);
+    if (!before) {
+      const picks=()=>page.evaluate(()=>fixture.picks);
+      const dial=q(".t3p-wheel-ring");
+      const showWheel=async()=>{await hold();await q(".t3p-wheel-option").first().waitFor()};
+      const mods=[{altKey:true},{altKey:true,ctrlKey:true},{ctrlKey:true,shiftKey:true}];
+      await page.evaluate(()=>{
+        const guard=document.createElement("div");
+        guard.id="guards";
+        guard.innerHTML='<div class="cm-editor"><span>Gutter</span></div><div class="monaco-editor">Code</div><div role="listbox">List</div>';
+        document.querySelector("#chat").append(guard);
+      });
+      for (const sel of [".xterm","#other",".ProseMirror",".t3p-notes",".cm-editor span",".monaco-editor","#guards [role=listbox]"]) {
+        for (const flags of mods) assert.equal(await wheel(sel,flags),false,mode+" consumed scroll in "+sel);
+      }
+      for (const role of ["dialog","menu"]) {
+        await page.evaluate(role=>document.querySelector("#guards").setAttribute("role",role),role);
+        for (const flags of mods) {
+          assert.equal(await wheel("#guards",flags),false);
+          assert.equal(await wheel("#chat",flags),false,"modal leaked a scroll through to chat");
+        }
+      }
+      await page.evaluate(()=>document.querySelector("#guards").remove());
+      assert.equal(await q("[data-t3p-carousel], [data-t3p-effort-carousel]").count(),0);
+      await showWheel();await page.mouse.move(624,230);
+      const labs=await q(".t3p-wheel-option").evaluateAll(els=>els.map(el=>el.dataset.lab));
+      assert.deepEqual(labs,["OpenAI","OpenAI","OpenAI","Claude","Claude","Gemini"]);
+      const colors=await q(".t3p-wheel-color").evaluateAll(els=>els.map(el=>getComputedStyle(el).stroke));
+      assert.ok(colors[3]!==colors[4] && new Set(colors).size>=4,"lab tier colors indistinct");
+      await page.evaluate(()=>document.documentElement.classList.add("light"));await shot("wheel-light");
+      await page.evaluate(()=>document.documentElement.classList.remove("light"));
+      assert.match(await q(".t3p-wheel-hub").innerText(),/GPT-6.2-Sol/);await shot("highlight");
+      const opus=await q('.t3p-wheel-option[data-lab="Claude"]').last().boundingBox();
+      await page.mouse.move(opus.x+opus.width/2,opus.y+opus.height/2);
+      assert.match(await q(".t3p-wheel-hub").innerText(),/Opus/);
+      await example(q(".t3p-model-wheel"),"model-switcher");
+      await page.mouse.move(624,373);await release();
+      assert.deepEqual(await picks(),[],"neutral hub");
+      await showWheel();await page.mouse.move(624,230);await press("Escape");await release();
+      await showWheel();await page.mouse.click(624,230,{button:"right"});await release();
+      assert.deepEqual(await picks(),[],"escape or right click selected");
+      await showWheel();await page.mouse.move(624,230);await release();
+      assert.deepEqual(await picks(),["model:5:codexslot0"]);
+      await page.evaluate(()=>fixture.disabled=1);
+      await showWheel();await press("ArrowRight");
+      assert.match(await q(".t3p-wheel-hub").innerText(),/GPT-6-Astra/);
+      await release();assert.equal((await picks()).at(-1),"model:5:codexslot2");
+      await page.evaluate(()=>{fixture.disabled=null;fixture.delay=160});
+      await hold();assert.ok(await wheel("#chat",mods[1]));await release();await pause(600);
+      assert.equal((await picks()).at(-1),"model:6:claudeslot3","early release lost wheel");
+      await hold();await wheel("#chat",mods[1]);await page.evaluate(()=>fixture.props.activeThreadId="changed");await release();await pause(500);
+      assert.equal((await picks()).length,3,"stale change");
+      await page.evaluate(()=>{fixture.delay=0;fixture.count=12});
+      await showWheel();assert.equal(await q(".t3p-wheel-option").count(),9);await shot("favorites");
+      await press("PageDown");assert.equal(await q(".t3p-wheel-option").count(),3);
+      await page.mouse.move(624,230);await release();
+      assert.equal((await picks()).at(-1),"model:6:geminislot9");
+      await press("Control+Alt+2");await pause(180);assert.equal((await picks()).at(-1),"model:5:codexslot1");
+      await page.setViewportSize({width:320,height:568});await showWheel();await shot("compact");
+      assert.ok(await q(".t3p-model-wheel[data-compact]").isVisible());await release();
+      await page.setViewportSize({width:1280,height:800});
+      await page.keyboard.down("Control");await page.keyboard.down("Shift");
+      const project=q('[data-t3p-carousel="projects"] [role=option]').nth(1);
+      await project.waitFor();const pr=await project.boundingBox();await page.mouse.click(pr.x+12,pr.y+10,{button:"middle"});
+      await page.keyboard.up("Shift");await page.keyboard.up("Control");
+      assert.equal(await page.evaluate(()=>fixture.nav),0,"middle click opened a draft");
+      await press("Control+Alt+4");await pause(190);
+      await page.keyboard.down("Alt");await wheel("#chat",{altKey:true,deltaY:-80});
+      const effort=q("[data-t3p-effort-carousel]");
+      const levels=effort.getByRole("option");
+      const selected=effort.locator('[aria-selected="true"] > span');
+      const fill=()=>effort.evaluate(el=>parseFloat(el.style.getPropertyValue("--t3p-effort-fill")));
+      await levels.first().waitFor();await shot("effort");
+      assert.equal(await levels.first().getAttribute("data-lab"),"Claude");
+      assert.equal(await effort.getByRole("listbox").getAttribute("aria-orientation"),"vertical");
+      assert.equal(await selected.textContent(),"High");
+      assert.equal(await fill(),100);
+      assert.equal(await effort.locator('[aria-current=true] > span').textContent(),"Low");
+      assert.ok((await levels.first().boundingBox()).y < (await levels.last().boundingBox()).y);
+      await page.keyboard.up("Alt");await pause(180);
+      assert.deepEqual(await page.evaluate(()=>fixture.levels),["high"]);
+      await press("Alt+7");await pause(180);
+      assert.deepEqual(await page.evaluate(()=>fixture.levels),["high"],"Alt+7 on a two-level model must not change its effort");
+      await press("Control+Alt+1");await pause(190);
+      await page.evaluate(()=>fixture.fullEffort=true);
+      await page.keyboard.down("Alt");await levels.nth(6).waitFor();
+      const shades = await levels.evaluateAll(els=>els.map(el=>getComputedStyle(el.querySelector("kbd")).color));
+      assert.equal(new Set(shades).size,7,"effort levels must all have distinct shades");
+      assert.deepEqual(await levels.locator("kbd").allTextContents(),["7","6","5","4","3","2","1"]);
+      assert.ok(Math.abs(await fill()-300/7)<.01);
+      await press("ArrowUp");assert.equal(await selected.textContent(),"Extra High");
+      await press("ArrowRight");assert.equal(await selected.textContent(),"Max");
+      assert.ok(Math.abs(await fill()-500/7)<.01);
+      await page.mouse.move(640,80);
+      await pause(200);
+      assert.match(await effort.locator(".t3p-effort-meter").evaluate(el=>getComputedStyle(el,"::before").backgroundImage),/gradient/);
+      await example(effort,"effort-switcher");
+      await page.evaluate(()=>document.documentElement.classList.add("light"));
+      await shot("effort-light");
+      await page.evaluate(()=>document.documentElement.classList.remove("light"));
+      await wheel("#chat",{altKey:true,deltaY:-100});
+      assert.equal(await selected.textContent(),"Ultra");
+      await wheel("#chat",{altKey:true,deltaY:-100});
+      assert.equal(await selected.textContent(),"persistent");
+      assert.equal(await fill(),100);
+      await press("ArrowDown");await press("ArrowDown");
+      await press("ArrowDown");await press("ArrowLeft");
+      assert.equal(await selected.textContent(),"High");
+      await wheel("#chat",{altKey:true,deltaY:80});
+      assert.equal(await selected.textContent(),"Medium");
+      await press("ArrowDown");await press("ArrowDown");
+      assert.equal(await selected.textContent(),"Low");
+      assert.ok(Math.abs(await fill()-100/7)<.01);
+      await press("Escape");await page.keyboard.up("Alt");
+      assert.deepEqual(await page.evaluate(()=>fixture.levels),["high"],"Escape must not apply a preview");
+      await page.keyboard.down("Alt");await levels.first().waitFor();
+      await levels.first().click();await page.keyboard.up("Alt");await pause(180);
+      assert.deepEqual(await page.evaluate(()=>fixture.levels),["high","persistent"],"top row must pick highest effort once");
+      await page.keyboard.down("Alt");await levels.first().waitFor();
+      const rail=await effort.locator(".t3p-effort-meter").boundingBox();
+      const low=await levels.last().boundingBox();
+      assert.ok(rail.x+rail.width < low.x,"the bar should not overlap the row outline");
+      await page.mouse.click(rail.x+rail.width/2,low.y+low.height/2);
+      await page.keyboard.up("Alt");await pause(180);
+      assert.deepEqual(await page.evaluate(()=>fixture.levels),["high","persistent","low"],"clicking the bar picks the adjacent row");
+      await page.setViewportSize({width:320,height:272});
+      await page.keyboard.down("Alt");await levels.first().waitFor();
+      for (let i=0;i<4;i++) await press("ArrowUp");
+      const bounds=await effort.boundingBox();
+      assert.ok(bounds.x>=0 && bounds.y>=0 && bounds.x+bounds.width<=320 && bounds.y+bounds.height<=272);
+      const visible=await effort.getByRole("listbox").boundingBox();
+      const highest=await levels.first().boundingBox();
+      assert.ok(highest.y>=visible.y-1 && highest.y+highest.height<=visible.y+visible.height+1);
+      assert.equal(await selected.textContent(),"persistent");
+      await press("Escape");await page.keyboard.up("Alt");
+      await page.setViewportSize({width:1280,height:800});
+      await press("Alt+7");await pause(180);
+      assert.deepEqual(await page.evaluate(()=>fixture.levels.slice(3)),["persistent"],"quick Alt+7 should apply once");
+      await page.keyboard.down("Alt");await levels.nth(6).waitFor();await press("7");await page.keyboard.up("Alt");await pause(180);
+      assert.deepEqual(await page.evaluate(()=>fixture.levels.slice(4)),["persistent"],"Alt+7 should also work in the meter");
+      await page.evaluate(()=>fixture.openPicker());
+      const seventh=q('[data-effort-level="persistent"]');
+      await seventh.locator("[data-t3p-effort-key]").waitFor();
+      assert.equal(await seventh.getAttribute("aria-keyshortcuts"),"Alt+7");
+      assert.match(await seventh.locator("kbd").innerText(),/^(Alt\+|⌥)7$/);
+      await q("[data-model-picker-content] input").focus();await press("Alt+7");await pause(150);
+      assert.deepEqual(await page.evaluate(()=>fixture.levels.slice(5)),["persistent"],"Alt+7 should work in the open model picker");
+      await page.evaluate(()=>document.querySelector("[data-model-picker-content]")?.remove());
+      const openDirection=async()=>{
+        await toolbar.click();
+        await menu.getByRole("tab",{name:"Settings"}).click();
+        await q(".t3p-panel-search input").fill("effort direction");
+        await menu.getByRole("radiogroup",{name:"Effort direction"}).waitFor();
+      };
+      const up=menu.getByRole("radio",{name:"Bottom up"});
+      const down=menu.getByRole("radio",{name:"Top down"});
+      await openDirection();
+      assert.ok(await up.isChecked());
+      await up.focus();await press("ArrowRight");
+      assert.ok(await down.isChecked(),"direction should be selectable by keyboard");
+      await shot("effort-settings");
+      await press("Escape");await press("Escape");
+      await q("#background").focus();
+      await page.keyboard.down("Alt");await wheel("#chat",{altKey:true,deltaY:100});
+      await levels.nth(6).waitFor();
+      assert.deepEqual(await levels.locator("kbd").allTextContents(),["1","2","3","4","5","6","7"]);
+      assert.equal(await selected.textContent(),"Extra High","wheel down should raise effort in top-down order");
+      await press("ArrowDown");assert.equal(await selected.textContent(),"Max");
+      assert.ok(Math.abs(await fill()-500/7)<.01);
+      await page.mouse.move(640,80);await pause(200);await shot("effort-down");
+      await press("ArrowUp");assert.equal(await selected.textContent(),"Extra High");
+      await wheel("#chat",{altKey:true,deltaY:-100});assert.equal(await selected.textContent(),"High");
+      const bottom=await levels.last().boundingBox();
+      const downBar=await effort.locator(".t3p-effort-meter").boundingBox();
+      await page.mouse.click(downBar.x+downBar.width/2,bottom.y+bottom.height/2);
+      await page.keyboard.up("Alt");await pause(180);
+      assert.deepEqual(await page.evaluate(()=>fixture.levels.slice(6)),["persistent"],"bottom of reversed bar should select level 7 once");
+      await press("Alt+1");await pause(180);await press("Alt+7");await pause(180);
+      assert.deepEqual(await page.evaluate(()=>fixture.levels.slice(7)),["low","persistent"],"direction must never renumber the shortcuts");
+      await press("Alt+ArrowDown");await pause(220);
+      assert.deepEqual(await page.evaluate(()=>fixture.levels.slice(9)),["extra high"],"quick Alt+Down should increase top-down effort once");
+      await openDirection();
+      assert.ok(await down.isChecked(),"direction did not persist");
+      await up.check();
+      await press("Escape");await press("Escape");
+      await q("#background").focus();await page.keyboard.down("Alt");await levels.nth(6).waitFor();
+      assert.equal(await levels.first().locator("kbd").textContent(),"7","restored bottom-up order");
+      await press("Escape");await page.keyboard.up("Alt");
+      await press("Alt+ArrowUp");await pause(220);
+      assert.deepEqual(await page.evaluate(()=>fixture.levels.slice(10)),["extra high"],"quick Alt+Up should increase bottom-up effort once");
+      await q("#other").focus();await press("Alt+ArrowDown");await pause(130);
+      assert.equal(await page.evaluate(()=>fixture.levels.length),11,"no Alt+arrow shortcuts in other editors");
+      await q("#background").focus();
+      await page.evaluate(()=>fixture.fullEffort=false);
+      await press("Control+Alt+4");await pause(190);
+      assert.equal(await dial.count(),0);
+      await page.evaluate(()=>fixture.delay=225);
+      await hold();await dial.waitFor();await page.mouse.move(624,230);await release();await pause(780);
+      assert.equal((await picks()).at(-1),"model:5:codexslot0","release during picker load dropped pointer gesture");
+      await page.evaluate(()=>fixture.delay=0);
+    }
+    await openImage();await shot("annotate");
+    await page.setViewportSize({width:390,height:730});await shot("mobile");
+    await page.setViewportSize({width:1280,height:800});
+    if (!before) {
+      const editor=q(".t3p-annotate"), board=q(".t3p-board"), canvas=board.locator("canvas");
+      const point=async(x,y)=>{
+        const r=await canvas.boundingBox();
+        return [r.x+r.width*(54+x)/1308,r.y+r.height*(54+y)/788];
+      };
+      const markCount=()=>q(".t3p-mark-notes li").count();
+      const tool=()=>q('[data-tool][aria-pressed="true"]').getAttribute("data-tool");
+      const drag=async(a,b)=>{
+        await page.mouse.move(...a);await page.mouse.down();
+        await page.mouse.move(...b,{steps:5});await page.mouse.up();
+      };
+      const view=()=>board.evaluate(el=>[el.scrollLeft,el.scrollTop]);
+      const ink=q(".t3p-ink");
+      const dirty=q(".t3p-discard");
+      const note=q(".t3p-pop textarea");
+      const act=id=>q('[data-act="'+id+'"]');
+      const clickAt=async(x,y,options)=>page.mouse.click(...await point(x,y),options);
+      await editor.waitFor();
+      assert.equal(await tool(),"pan");
+      await clickAt(500,510);
+      assert.ok(await act("undo").isDisabled());
+      await press("Shift+Tab");
+      assert.ok(await editor.evaluate(el=>el.contains(document.activeElement)),"focus escaped editor");
+      await canvas.focus();
+      const [clientX,clientY]=await point(515,310);
+      assert.equal(await wheel(".t3p-board canvas",{deltaMode:1,ctrlKey:true,deltaY:-18,clientX,clientY}),true);
+      const [zoomX,zoomY]=await point(515,310);
+      assert.ok(Math.hypot(zoomX-clientX,zoomY-clientY)<2,"zoom drifted at pointer");
+      const initial=await view();
+      await page.mouse.move(clientX,clientY);await page.mouse.wheel(22,80);
+      await page.waitForFunction(y=>document.querySelector(".t3p-board").scrollTop>y,initial[1]);
+      const scrolled=await view();
+      assert.ok(scrolled[0]>initial[0] && scrolled[1]>initial[1],"two-axis scroll");
+      await drag([520,310],[570,360]);assert.ok((await view())[0]<scrolled[0]-40);
+      await press("p");await page.keyboard.down("Space");
+      await drag([520,310],[570,360]);await page.keyboard.up("Space");
+      assert.ok(await act("undo").isDisabled(),"space pan drew a line");
+      assert.equal(await tool(),"pen");await press("Control+0");
+      await press("n");await clickAt(400,120,{button:"middle"});assert.equal(await markCount(),0);
+      await drag(await point(500,130),await point(500,280));assert.equal(await markCount(),0);
+      await clickAt(420,132);await note.waitFor();
+      await page.keyboard.type("Move this heading");await press("Shift+Enter");
+      await page.keyboard.type("and align with chart");
+      await shot("comment");
+      await press("Enter");assert.ok(await note.isHidden());assert.equal(await markCount(),1);
+      const source=await point(420,132);
+      await press("i");await page.mouse.move(...source);
+      assert.equal(await q(".t3p-loupe span").textContent(),"#101928","sampler picked ink");
+      await shot("pick");
+      await page.mouse.click(...source);await ink.waitFor();
+      assert.equal(await tool(),"pin");
+      await q("[data-copy-hex]").click();
+      assert.equal(await page.evaluate(()=>fixture.hex),"#101928");
+      const hex=q("[data-hex]");
+      await hex.fill("nope");assert.ok(await q("[data-recolor]").isDisabled());
+      await hex.fill("#8af");await shot("palette");await q("[data-recolor]").click();
+      const badgeColor=()=>q(".t3p-mark-notes .t3p-mark-number").first().evaluate(el=>el.style.background);
+      assert.equal(await badgeColor(),"rgb(136, 170, 255)");
+      await press("Control+z");assert.equal(await badgeColor(),"rgb(255, 59, 48)");
+      await press("Control+Shift+z");assert.equal(await badgeColor(),"rgb(136, 170, 255)");
+      await press("h");
+      await drag(await point(420,132),await point(504,150));
+      await clickAt(504,150);await note.waitFor();
+      assert.equal(await note.inputValue(),"Move this heading\nand align with chart");
+      await note.fill("Move this heading");await q("[data-pop-save]").click();
+      await press("Control+z");assert.match(await q(".t3p-mark-notes").innerText(),/align/);
+      await press("Control+y");
+      await press("a");await drag(await point(870,115),await point(1020,210));await note.fill("Check conversion");
+      await press("Enter");
+      await press("b");await drag(await point(48,365),await point(315,625));await note.fill("Adjust axis");await press("Enter");
+      await press("p");await drag(await point(880,560),await point(1050,525));
+      assert.equal(await markCount(),3);
+      await press("Delete");assert.equal(await markCount(),3);
+      await act("undo").click();await act("clear").click();assert.equal(await markCount(),0);
+      await act("undo").click();assert.equal(await markCount(),3);
+      await q(".t3p-mark-notes button").nth(1).click();await q("[data-pop-remove]").click();assert.equal(await markCount(),2);
+      await press("Control+z");
+      await q("[data-first-number]").fill("7");await press("Enter");
+      assert.equal(await q(".t3p-mark-notes .t3p-mark-number").last().innerText(),"9");
+      await q("[data-overall]").fill("Please review.");await press("Escape");
+      await press("Escape");await dirty.waitFor();await press("Escape");assert.ok(await dirty.isHidden());
+      await clickAt(100,100,{button:"right"});await dirty.waitFor();await q("[data-keep]").click();
+      await shot("marks");
+      await example(editor,"image-annotation");
+      await page.setViewportSize({width:360,height:660});await q(".t3p-mark-notes button").first().click();
+      await shot("mobile-note");await press("Enter");
+      assert.ok(await editor.evaluate(el=>el.scrollWidth<=el.clientWidth),"mobile overflow");
+      await page.setViewportSize({width:1280,height:800});
+      await act("copy").click();
+      await page.waitForFunction(()=>!!fixture.copied&&!document.querySelector("[aria-busy=true].t3p-annotate"));
+      assert.equal(await page.evaluate(()=>fixture.copied.type),"image/png");
+      await page.evaluate(()=>fixture.props.activeThreadId="elsewhere");
+      await act("send").click();
+      assert.equal(await page.evaluate(()=>fixture.files.length),0,"wrong draft");
+      await act("cancel").click();await q("[data-discard]").click();
+      await openImage(true);
+      assert.equal(await markCount(),3,"editable copy lost marks");
+      assert.equal(await q("[data-overall]").inputValue(),"Please review.");
+      assert.equal(await tool(),"pan","reopened in drawing mode");
+      await press("Control+Enter");await editor.waitFor({state:"detached"});
+      const result=await page.evaluate(()=>[fixture.files.map(f=>f.name),fixture.texts,document.querySelector(".ProseMirror").textContent,fixture.pressed]);
+      assert.equal(result[0].length,1);assert.equal(result[1].length,1);assert.equal(result[3],0);
+      assert.match(result[2],/^Example draft\s+Annotated .*Please review\.\s+- Mark 7: Move this heading\s+- Mark 8: Check conversion\s+- Mark 9: Adjust axis/s);
+      await toolbar.click();await q(".t3p-tool").filter({hasText:"Annotate screenshot"}).click();
+      await q(".t3p-import-zone").evaluate(async el=>{
+        const data=new DataTransfer();
+        data.items.add(new File([await (await fetch(fixture.src)).blob()],"pasted.png",{type:"image/png"}));
+        el.dispatchEvent(new ClipboardEvent("paste",{bubbles:true,cancelable:true,clipboardData:data}));
+      });
+      await editor.waitFor();assert.equal(await markCount(),0);
+      assert.equal(await q(".t3p-annotate-title").innerText(),"pasted.png");
+      await clickAt(680,290,{button:"right"});await editor.waitFor({state:"detached"});
+      assert.ok(await toolbar.evaluate(el=>el===document.activeElement),"focus did not return after import");
+      await page.evaluate(()=>fixture.demoVideo());
+      const video=q("video"), capture=q(".t3p-video-capture");
+      await video.hover();await capture.waitFor();
+      assert.equal(await capture.count(),1);
+      assert.equal(await capture.textContent(),"");
+      assert.equal(await capture.getAttribute("aria-keyshortcuts"),"Shift+A");
+      assert.equal(await capture.getAttribute("aria-label"),"Capture frame and annotate");
+      assert.match(await capture.getAttribute("title"),/Shift\+A/);
+      assert.equal(await video.getAttribute("controlslist"),null,"native fullscreen must stay enabled");
+      assert.equal(await q("[data-t3p-video-player] button").count(),1);
+      const player=q("[data-t3p-video-player]");
+      const resizePlayer=async width=>player.evaluate((el,w)=>el.style.width=w+"px",width);
+      await resizePlayer(300);
+      await page.waitForFunction(()=>!document.querySelector("video").hasAttribute("data-t3p-video-slot"));
+      const small=await video.boundingBox(),fallback=await capture.boundingBox();
+      assert.ok(fallback.y+fallback.height<small.y+small.height-72,"keep compact media controls clear");
+      await resizePlayer(160);
+      await capture.waitFor({state:"hidden"});
+      assert.equal(await video.getAttribute("controlslist"),null);
+      await resizePlayer(640);
+      await video.hover();
+      if (await page.evaluate(()=>CSS.supports("anchor-scope: --t3p-volume"))) {
+        await page.waitForSelector("video[data-t3p-video-slot]");
+        await capture.waitFor();
+        const box=await video.boundingBox(),camera=await capture.boundingBox();
+        const offset=box.x+box.width-(camera.x+camera.width/2);
+        assert.ok(camera.y>box.y+box.height-90&&camera.y+camera.height<=box.y+box.height);
+        assert.ok(Math.abs(offset-120)<2,"camera must occupy its own slot before native fullscreen and menu");
+      }
+      await capture.hover();await shot("video");
+      await capture.click();await editor.waitFor({timeout:15000});
+      assert.match(await q(".t3p-annotate-title").textContent(),/Overview at .*s.png/);
+      assert.ok(await page.evaluate(()=>document.querySelector("video").paused && !fixture.videoClicks));
+      assert.equal(await tool(),"pan");
+      await press("Escape");await editor.waitFor({state:"detached"});
+      await page.waitForFunction(()=>document.querySelector(".t3p-video-capture")?.disabled===false &&
+        document.querySelector("video")?.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA);
+      await q("video").focus();await press("Shift+A");await editor.waitFor({timeout:15000});
+      await press("Escape");await editor.waitFor({state:"detached"});
+      if (await video.evaluate(el=>el.hasAttribute("data-t3p-video-slot")&&document.fullscreenEnabled)) {
+        // Enter through Chromium's own button. requestFullscreen() would miss
+        // the case where the native button swallows Shift+A after a click.
+        await video.hover();
+        const camera=await capture.boundingBox();
+        await video.evaluate(el=>{
+          fixture.enteredFullscreen=false;
+          el.addEventListener("fullscreenchange",()=>{fixture.enteredFullscreen=true},{once:true});
+        });
+        await page.mouse.click(camera.x+camera.width/2+48,camera.y+camera.height/2);
+        // The fullscreen element changes before Chromium dispatches the event
+        // that returns focus from its internal fullscreen button to the video.
+        await page.waitForFunction(()=>fixture.enteredFullscreen &&
+          document.fullscreenElement===document.querySelector("video") &&
+          document.querySelector(".t3p-video-capture")?.disabled===false);
+        await press("Shift+A");await editor.waitFor({timeout:15000});
+        assert.equal(await page.evaluate(()=>!!document.fullscreenElement),false);
+        await press("Escape");await editor.waitFor({state:"detached"});
+      }
+      await page.evaluate(()=>fixture.stopVideo());
+    }
+    if (!before && desktop) {
+      // Enable the optional desktop bridge only in this fixture. No local launcher can run.
+      await page.evaluate(()=>{
+        const play={label:"Start",actionId:"default"};
+        const details={label:"Open reports",actionId:"reports"};
+        window.__T3P_QUICK_LAUNCHERS__=[{id:"sample",label:"Examples",shortcut:"Ctrl+G",hasMenu:true,canLaunch:true}];
+        fixture.launches=[];
+        window.__t3pLauncher=json=>{
+          const request=JSON.parse(json);
+          if(request.quickLauncherLaunch) fixture.launches.push(request.quickLauncherLaunch.actionId);
+          const state=request.quickLauncher?{items:[{label:"Dashboard",id:"atlas",defaultAction:play,actions:[play,details]}],
+            checkedAt:new Date().toISOString()}:request.get?{offNow:true,offNextStart:true}:{pending:true};
+          window.__t3pLauncherReply({id:request.id,state});
+        };
+        document.body.append(document.createElement("div"));
+      });
+      const button=q("[data-t3p-quick-launcher]");
+      const panel=q(".t3p-ql-popover");
+      await button.waitFor();await toolbar.click();await press("Control+g");
+      assert.ok(await panel.isHidden(),"launcher opened over Plus settings");
+      await menu.getByRole("tab",{name:"Shortcuts"}).click();
+      assert.match(await menu.innerText(),/Examples\s+Ctrl\+G/);
+      await press("Escape");
+      await press("Control+g");
+      await q(".t3p-ql-main").waitFor();
+      assert.equal(await wheel(".t3p-ql-list",{ctrlKey:true,shiftKey:true}),false);
+      await press("ArrowDown");await press("ArrowRight");assert.equal(await q(".t3p-ql-action").count(),2);
+      await press("ArrowLeft");assert.equal(await q(".t3p-ql-action").count(),0);
+      await press("/");await page.keyboard.type("reports");
+      assert.equal(await q(".t3p-ql-action").count(),1);
+      await q(".t3p-ql-expand").click();
+      assert.equal(await q(".t3p-ql-action").count(),0,"filtered row did not collapse");
+      await press("ArrowRight");
+      assert.equal(await q(".t3p-ql-action").count(),1,"filtered row did not expand");
+      await press("ArrowLeft");assert.equal(await q(".t3p-ql-action").count(),0);
+      await q(".t3p-ql-main").click();
+      assert.equal(await q(".t3p-ql-action").count(),1);
+      assert.deepEqual(await page.evaluate(()=>fixture.launches),[],"collapse launched the hidden default command");
+      await press("/");
+      await shot("launcher");
+      await press("Enter");await panel.waitFor({state:"detached"});
+      assert.deepEqual(await page.evaluate(()=>fixture.launches),["reports"]);
+      await button.click();await press("1");
+      assert.deepEqual(await page.evaluate(()=>fixture.launches),["reports","default"]);
+      await button.click();await q(".t3p-ql-expand").click();
+      await q(".t3p-ql-action").last().click();
+      assert.deepEqual(await page.evaluate(()=>fixture.launches),["reports","default","reports"]);
+      await button.click();await press("Escape");
+      assert.equal(await button.evaluate(el=>el===document.activeElement),true);
+    }
+    assert.deepEqual(errors,[]);
+    assert.deepEqual(await page.evaluate(()=>Object.entries(__t3p.health()).filter(([,state])=>state==="broken")),[]);
+    await page.evaluate(()=>__t3p.stop());
+    await page.context().close();
+    if (!before) {
+      await checkWorkspaceControls(browser, code, desktop);
+      await checkSwitcherLayouts(browser, code, desktop);
+    }
+    console.log(mode,"passed");
+  }
+  if(!before)await checkBrowserControls(browser,dir);
+  await browser.close();
+} finally {
+  if (child.exitCode===null) {
+    assert.deepEqual(identity(),started);
+    assert.equal(started.parentPid,process.pid);
+  }
+  await launcher.close();
+  record("closed");
+}
